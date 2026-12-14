@@ -125,7 +125,7 @@ try:
 except PatchError:
     check("锚点缺失时抛 PatchError", True)
 
-print("\n[5] start.sh 补丁锚点")
+print("\n[5] start.sh 补丁锚点（旧版上游 0.2.3.x）")
 MIN_START = '''#!/bin/bash
 is_running() {
   [ -f "$PID_FILE" ] || return 1
@@ -159,6 +159,69 @@ try:
     check("start.sh 锚点缺失时抛 PatchError", False, "竟然静默通过了")
 except PatchError:
     check("start.sh 锚点缺失时抛 PatchError", True)
+
+print("\n[6] start.sh 补丁锚点（新版上游 v0.3.0-rc.1+）")
+MIN_START_NEW = '''#!/bin/bash
+_pid_is_this_instance() {
+  local pid="$1"
+  [ -n "$pid" ] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+}
+
+is_running() {
+  if [ -f "$PID_FILE" ]; then
+    local pid
+    pid=$(cat "$PID_FILE" 2>/dev/null)
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && return 0
+  fi
+  # 升级后残留：PID 文件还躺在旧版本目录里（历史布局），进程也还活着 —— 仍然算「在运行」
+  local _legacy _pid
+  for _legacy in "${DSH_PKG_VAR_ROOT:-}"/*/"${APP_NAME}.pid"; do
+    [ -f "$_legacy" ] || continue
+    _pid="$(cat "$_legacy" 2>/dev/null)"
+    _pid_is_this_instance "$_pid" && return 0
+  done
+  return 1
+}
+ensure_tmpfile_writable() {
+  local f="$1"
+  if : > "$f" 2>/dev/null; then
+    return 0
+  fi
+  echo "[!] 无法写入 $f（请检查该路径及其父目录的权限/属主）" >&2
+  return 1
+}
+cmd_start() {
+  ensure_tmpfile_writable "$LOG_FILE" || return 1
+  echo "! 端口未就绪，请查看日志: $LOG_FILE"
+}
+'''
+out3 = patch_start_script(MIN_START_NEW)
+check("新版：注入 _pid_is_ours()", "_pid_is_ours()" in out3)
+check("新版：主路径已加身份校验",
+      'kill -0 "$pid" 2>/dev/null && _pid_is_ours "$pid" && return 0' in out3)
+check("新版：保留上游 legacy 扫描",
+      '_pid_is_this_instance "$_pid" && return 0' in out3)
+check("新版：保留上游 legacy 循环",
+      'for _legacy in "${DSH_PKG_VAR_ROOT:-}"/*/"${APP_NAME}.pid"' in out3)
+check("新版：未整函数替换掉上游实现",
+      'if [ -f "$PID_FILE" ]; then' in out3)
+check("新版：日志轮转函数注入", "ensure_logf_append()" in out3)
+check("新版：失败留痕写入崩溃日志", '>> "${CRASH_FILE}"' in out3)
+
+try:
+    patch_start_script(MIN_START_NEW.replace("is_running() {", "is_running_x() {"))
+    check("新版：函数头锚点缺失时抛 PatchError", False, "竟然静默通过了")
+except PatchError:
+    check("新版：函数头锚点缺失时抛 PatchError", True)
+
+try:
+    patch_start_script(MIN_START_NEW.replace(
+        '[ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && return 0',
+        '[ -n "$pid" ] && kill -0 "$pid" 2>/dev/null'))
+    check("新版：主路径锚点缺失时抛 PatchError", False, "竟然静默通过了")
+except PatchError:
+    check("新版：主路径锚点缺失时抛 PatchError", True)
 
 print()
 if failures:

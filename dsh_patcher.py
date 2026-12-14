@@ -513,6 +513,36 @@ is_running() {
   _pid_is_ours "$pid"
 }'''
 
+# ---------------------------------------------------------------------------
+# 上游 v0.3.0-rc.1 起重写了 is_running()：
+#   主路径仍只做 `kill -0`（PID 复用误判依旧存在），
+#   新增的 legacy 分支才用 _pid_is_this_instance() 做身份校验。
+# 因此对新版只补「主路径那一行」，保留上游新增的 legacy 扫描；
+# 旧版（0.2.3.x）继续走上面的整函数替换。
+# ---------------------------------------------------------------------------
+_PID_IS_OURS_FN = '''_pid_is_ours() {
+  local pid="$1" cl
+  [ -n "$pid" ] || return 1
+  cl="$(tr '\\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)" || return 1
+  [ -n "$cl" ] || return 1
+  # 只认守护进程特征：它以 node -e 内联脚本 + DSH_REPAIR_* 环境变量启动。
+  #   ⚠ 不能用 "$APP_NAME" 做兜底匹配：用套件自带 node 跑的任何进程 cmdline 里都含
+  #   包路径，那样等于没校验（实测：一个 sleep 进程就被误判成"已在运行"）。
+  case "$cl" in
+    *DSH_REPAIR_DIR*|*DSH_REPAIR_PID_FILE*) return 0 ;;
+  esac
+  return 1
+}
+
+'''
+
+_OLD_IS_RUNNING_FN_HEAD = 'is_running() {'
+_NEW_IS_RUNNING_FN_HEAD = _PID_IS_OURS_FN + 'is_running() {'
+
+_OLD_IS_RUNNING_MAIN = '    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && return 0'
+_NEW_IS_RUNNING_MAIN = '    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && _pid_is_ours "$pid" && return 0'
+
+
 _OLD_TMPFILE_FUNC_TAIL = '''  echo "[!] 无法写入 $f（请检查该路径及其父目录的权限/属主）" >&2
   return 1
 }'''
@@ -580,7 +610,19 @@ def patch_start_script(start_content: str) -> str:
             content = content.replace(old, new)
 
     # 2) PID 身份校验
-    content = _replace_once(content, _OLD_IS_RUNNING, _NEW_IS_RUNNING, "is_running()")
+    #    新版上游（rc.1+）只补主路径一行，保留其 legacy 扫描；
+    #    旧版上游整函数替换。两者都不命中才算锚点缺失。
+    if _OLD_IS_RUNNING_MAIN in content:
+        content = _replace_once(
+            content, _OLD_IS_RUNNING_FN_HEAD, _NEW_IS_RUNNING_FN_HEAD,
+            "is_running() 函数头（新版）"
+        )
+        content = _replace_once(
+            content, _OLD_IS_RUNNING_MAIN, _NEW_IS_RUNNING_MAIN,
+            "is_running() 主路径（新版）"
+        )
+    else:
+        content = _replace_once(content, _OLD_IS_RUNNING, _NEW_IS_RUNNING, "is_running()")
 
     # 3) 日志轮转函数
     content = _replace_once(
